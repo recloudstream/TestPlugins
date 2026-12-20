@@ -21,7 +21,7 @@ internal fun Document.matchesSiEpisode(path: String, matchedNumber: Int?): Boole
     val pathNumber = siEpisodeNumber(path)
     val expected = matchedNumber?.toString() ?: pathNumber ?: return true
     if (pathNumber != null && pathNumber != expected) return false
-    val heading = selectFirst("article .epheader h1.entry-title, article .megavid .mvelement h1.entry-title")?.text()
+    val heading = selectFirst("article .epheader h1.entry-title, article .megavid .mvelement h1.entry-title, main.aw-watch-main .aw-watch-current b")?.text()
     val headingNumber = heading?.let { watchHeading.find(it)?.number() }
     if (headingNumber != null && headingNumber != expected) return false
     val canonical = selectFirst("head link[rel=canonical][href]")?.absUrl("href")?.toHttpUrlOrNull()

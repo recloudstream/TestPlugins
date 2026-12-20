@@ -143,6 +143,69 @@ class AniWaveCatalogTest {
         <div class="eplister"><ul>$entries</ul></div></article></div>
     """
 
+    // Reduced December 2026 title layout; archive cards still use the legacy markup above.
+    private fun redesignedEpisode(href: String, number: String, title: String) = """
+        <a class="aws-episode" data-number="$number" href="$href" title="$title">
+        <strong>Episode $number</strong><small>July 1</small></a>
+    """
+
+    private fun redesignedDetails(type: String, duration: String, entries: String, badge: String = "Sub") = """
+        <main class="aw-series"><section class="aws-hero"><img class="aws-poster" src="/art/poster.jpg">
+        <div class="aws-summary"><h1>Sample</h1><p class="aws-alias">An alias</p>
+        <div class="aws-badges"><span class="aws-status">Completed</span><span>$type</span>
+        <span>$duration</span><span>$badge</span></div></div></section>
+        <div class="aws-layout"><section><div class="aws-synopsis"><p>First paragraph.</p><p>Second paragraph.</p></div>
+        <div class="aws-episodes">$entries</div></section><aside><dl class="aws-facts">
+        <div><dt>Type</dt><dd>$type</dd></div><div><dt>Duration</dt><dd>$duration</dd></div>
+        <div><dt>Released</dt><dd>1999</dd></div><div><dt>Released on</dt><dd>May 11, 2024</dd></div></dl>
+        <div class="aws-genres"><a>Action</a><a>Adventure</a><a>Action</a></div></aside></div>
+        <div class="aws-related"><a href="/series/unrelated/"><img src="/art/unrelated.jpg"><h3>Unrelated</h3></a></div></main>
+    """
+
+    @Test
+    fun redesignedDetailPreservesFieldsEditionsAndFractionalEpisodeOrder() = runBlocking {
+        val last = redesignedEpisode("/sample-episode-3-english-dubbed/", "3", "Sample Episode 3 English Dubbed")
+        val fractional = redesignedEpisode("/sample-episode-2.5-english-subbed/", "2.50", "Sample Episode 2.5 English Subbed")
+        val first = redesignedEpisode("/sample-episode-2-english-subbed/", "2", "Sample Episode 2 English Subbed")
+        val html = redesignedDetails("Anime", "23 min. per ep.", last + fractional + first + first +
+            redesignedEpisode("https://outside.test/sample-episode-1/", "1", "Untrusted") +
+            redesignedEpisode("https://guest@aniwave.test/sample-episode-1/", "1", "Credentials") +
+            redesignedEpisode("/sample-episode-1/#player", "1", "Fragment"))
+        val detail = requireNotNull(AniWaveCatalog(base) { html }.detail("$base/series/sample/"))
+
+        assertEquals("Sample", detail.card.title)
+        assertEquals(AniWaveKind.ANIME, detail.card.kind)
+        assertEquals("$base/art/poster.jpg", detail.card.poster)
+        assertEquals("First paragraph. Second paragraph.", detail.plot)
+        assertEquals(1999, detail.year)
+        assertEquals(23, detail.durationMinutes)
+        assertEquals(listOf("Action", "Adventure"), detail.tags)
+        assertEquals(listOf(2, null, 3), detail.episodes.map { it.number })
+        assertEquals(listOf("Sample Episode 2 English Subbed", "Sample Episode 2.5 English Subbed", "Sample Episode 3 English Dubbed"),
+            detail.episodes.map { it.title })
+        assertEquals(listOf(false, false, true), detail.episodes.map { it.dubbed })
+        assertTrue(detail.episodes.all { it.poster == detail.card.poster })
+        assertNull(detail.card.dubbed)
+    }
+
+    @Test
+    fun redesignedRowsRejectWrongNumbersBeforeDeduplicationAndUseTheAdvertisedEdition() = runBlocking {
+        val url = "/sample-episode-3/"
+        val entries = redesignedEpisode(url, "4", "Sample Episode 4") +
+            redesignedEpisode(url, "3", "Sample Episode 3") +
+            redesignedEpisode("/sample-episode-2.5/", "2.50", "Sample Episode 2.5")
+        val detail = requireNotNull(AniWaveCatalog(base) {
+            redesignedDetails("Special", "1 hr. 45 min.", entries, badge = "Dub")
+        }.detail("$base/series/sample/"))
+
+        assertEquals(AniWaveKind.OVA, detail.card.kind)
+        assertEquals(105, detail.durationMinutes)
+        assertEquals(listOf(null, 3), detail.episodes.map { it.number })
+        assertEquals(listOf("Sample Episode 2.5", "Sample Episode 3"), detail.episodes.map { it.title })
+        assertEquals(listOf(true, true), detail.episodes.map { it.dubbed })
+        assertEquals(true, detail.card.dubbed)
+    }
+
     @Test
     fun detailPreservesPreviewsSourceOrderAndFractionalSpecials() = runBlocking {
         val last = episode("/sample-3-english-dubbed/", "3", "Sample Episode 3 English Dubbed")

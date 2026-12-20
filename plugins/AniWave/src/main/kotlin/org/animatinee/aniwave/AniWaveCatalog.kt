@@ -103,7 +103,7 @@ internal class AniWaveCatalog(baseUrl: String, private val get: suspend (String)
             throw IOException("AniWave returned an unrecognized title list.")
         }
         val cards = entries.mapNotNull { link ->
-            val titleUrl = seriesUrl(link.absUrl("href")) ?: return@mapNotNull null
+            val titleUrl = link.siteUri("href")?.toString()?.let(::seriesUrl) ?: return@mapNotNull null
             val title = link.selectFirst(".tt h2")?.text()?.takeIf(String::isNotBlank)
                 ?: return@mapNotNull null
             val kind = kind(link.selectFirst(".typez")?.text()) ?: return@mapNotNull null
@@ -113,27 +113,37 @@ internal class AniWaveCatalog(baseUrl: String, private val get: suspend (String)
         }.distinctBy { it.url }
         val hasNext = expectedNext != null &&
             doc.select(".postbody .hpage a.r[href], .postbody .pagination a.next.page-numbers[href]")
-                .any { siteUri(it.absUrl("href")) == expectedNext }
+                .any { it.siteUri("href") == expectedNext }
         return AniWavePage(cards, hasNext)
     }
 
     suspend fun detail(url: String): AniWaveDetail? {
         val titleUrl = seriesUrl(url) ?: return null
         val doc = Jsoup.parse(get(titleUrl), titleUrl)
-        val info = doc.selectFirst(".postbody .bigcontent") ?: return null
-        val title = info.selectFirst(".infox h1.entry-title")?.text()?.takeIf(String::isNotBlank) ?: return null
-        val fields = info.select(".spe > span").mapNotNull { field ->
-            val key = field.selectFirst("b")?.text() ?: return@mapNotNull null
-            key.removeSuffix(":") to field.text().removePrefix(key).trim()
+        val modern = doc.selectFirst("main.aw-series")
+        val info = modern ?: doc.selectFirst(".postbody .bigcontent") ?: return null
+        val titleSelector = if (modern != null) ".aws-summary h1" else ".infox h1.entry-title"
+        val title = info.selectFirst(titleSelector)?.text()?.takeIf(String::isNotBlank) ?: return null
+        val fields = info.select(if (modern != null) ".aws-facts > div" else ".spe > span").mapNotNull { field ->
+            val key = field.selectFirst(if (modern != null) "dt" else "b")?.text() ?: return@mapNotNull null
+            val value = if (modern != null) field.selectFirst("dd")?.text() ?: return@mapNotNull null
+                else field.text().removePrefix(key).trim()
+            key.removeSuffix(":") to value
         }.toMap()
         val kind = kind(fields["Type"]) ?: return null
-        val poster = info.selectFirst(".thumb")?.let(::poster)
-        val edition = dubStatus(title)
-        val episodes = doc.select(".eplister > ul > li > a[href]").mapNotNull { link ->
-            val episodeUrl = siteUri(link.absUrl("href"))?.takeIf { WATCH_PATH.matches(it.path) }
+        val poster = if (modern != null) {
+            info.selectFirst(".aws-hero > img.aws-poster[src]")?.siteUri("src")?.toString()
+        } else info.selectFirst(".thumb")?.let(::poster)
+        val badge = modern?.select(".aws-badges > span")?.firstNotNullOfOrNull { dubStatus(it.text()) }
+        val edition = dubStatus(title, badge)
+        val links = if (modern != null) info.select(".aws-episodes > a.aws-episode[href]")
+            else doc.select(".eplister > ul > li > a[href]")
+        val episodes = links.mapNotNull { link ->
+            val episodeUrl = link.siteUri("href")?.takeIf { WATCH_PATH.matches(it.path) }
                 ?: return@mapNotNull null
-            val name = link.selectFirst(".epl-title")?.text()?.takeIf(String::isNotBlank)
-            val listed = link.selectFirst(".epl-num")?.text()
+            val name = (if (modern != null) link.attr("title") else link.selectFirst(".epl-title")?.text())
+                ?.takeIf(String::isNotBlank)
+            val listed = if (modern != null) link.attr("data-number") else link.selectFirst(".epl-num")?.text()
             val listedNumber = listed?.toBigDecimalOrNull()
             val pathNumber = siEpisodeNumber(episodeUrl.rawPath)
             // A mislabeled row must not claim the preceding episode's watch URL during deduplication.
@@ -146,9 +156,10 @@ internal class AniWaveCatalog(baseUrl: String, private val get: suspend (String)
 
         return AniWaveDetail(
             card = AniWaveCard(title, titleUrl, poster, kind, episodes.map { it.dubbed }.distinct().singleOrNull()),
-            plot = doc.selectFirst(".postbody .synp .entry-content")?.text()?.takeIf(String::isNotBlank),
+            plot = (modern?.selectFirst(".aws-synopsis") ?: doc.selectFirst(".postbody .synp .entry-content"))
+                ?.text()?.takeIf(String::isNotBlank),
             year = fields["Released"]?.let { YEAR.find(it)?.value?.toIntOrNull() },
-            tags = info.select(".genxed a").eachText().distinct(),
+            tags = info.select(if (modern != null) ".aws-genres a" else ".genxed a").eachText().distinct(),
             episodes = episodes,
             durationMinutes = fields["Duration"]?.let { duration ->
                 val hours = HOURS.find(duration)?.groupValues?.get(1)?.toIntOrNull() ?: 0
@@ -159,7 +170,14 @@ internal class AniWaveCatalog(baseUrl: String, private val get: suspend (String)
     }
 
     private fun poster(container: Element): String? =
-        container.selectFirst("img[src]")?.absUrl("src")?.let(::siteUri)?.toString()
+        container.selectFirst("img[src]")?.siteUri("src")?.toString()
+
+    private fun Element.siteUri(attribute: String): URI? = try {
+        // Jsoup's absUrl drops credentials. Validate the original URI components after resolution.
+        this@AniWaveCatalog.siteUri(URI(baseUri()).resolve(URI(attr(attribute))).toString())
+    } catch (_: URISyntaxException) {
+        null
+    }
 
     private fun seriesUrl(value: String): String? = siteUri(value)
         ?.takeIf { SERIES_PATH.matches(it.path) && it.rawQuery == null }

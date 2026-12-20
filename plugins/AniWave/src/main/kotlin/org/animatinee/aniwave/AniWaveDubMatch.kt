@@ -7,6 +7,7 @@ import java.text.Normalizer
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 
 internal data class AniWaveSavedEpisode(val seriesUrl: String, val number: Int, val dubbed: Boolean)
 
@@ -131,6 +132,7 @@ internal class AniWaveDubMatch(
     // in the episode header, excluding recommendation links and unverified URL slug guesses.
     fun parentSeries(page: Document): AniWaveSavedEpisode? {
         if (!sourcePath(page.location(), watchPath)) return null
+        if (page.selectFirst("main.aw-watch-main") != null) return redesignedParentSeries(page)
         val header = page.select("article .epheader, article .megavid .mvelement").singleOrNull() ?: return null
         val heading = header.selectFirst("h1.entry-title")?.text() ?: return null
         val record = episodeLabel(heading) ?: return null
@@ -149,6 +151,34 @@ internal class AniWaveDubMatch(
         val dubbed = record.series.dubbed ?: parent.second.dubbed ?: return null
         if (parent.second.dubbed != null && parent.second.dubbed != dubbed) return null
         return AniWaveSavedEpisode(parent.first, record.number, dubbed)
+    }
+
+    private fun redesignedParentSeries(page: Document): AniWaveSavedEpisode? {
+        val main = page.select("main.aw-watch-main").singleOrNull() ?: return null
+        val parent = main.select(".aw-watch-info h1 a[href]").singleOrNull() ?: return null
+        val parentUrl = sourceLink(parent) ?: return null
+        if (!sourcePath(parentUrl, seriesPath)) return null
+        val label = titleLabel(parent.text()) ?: return null
+        // The title heading no longer names the episode. Use the selected episode row,
+        // requiring its URL, title and the player's episode label to agree.
+        val selected = main.select(".aw-watch-numbers a[aria-current=page][href]").singleOrNull() ?: return null
+        val selectedUrl = sourceLink(selected) ?: return null
+        if (!sourcePath(selectedUrl, watchPath) || selectedUrl.trimEnd('/') != page.location().trimEnd('/')) return null
+        val record = episodeLabel(selected.attr("title")) ?: return null
+        if (siEpisodeNumber(URI(selectedUrl).rawPath) != record.number.toString() ||
+            selected.attr("data-number").toIntOrNull() != record.number ||
+            main.select(".aw-watch-current b").singleOrNull()?.text() != "Episode ${record.number}" ||
+            key(label.title) != key(record.series.title)
+        ) return null
+        val dubbed = record.series.dubbed ?: label.dubbed ?: return null
+        if (label.dubbed != null && label.dubbed != dubbed) return null
+        return AniWaveSavedEpisode(parentUrl, record.number, dubbed)
+    }
+
+    private fun sourceLink(link: Element): String? = try {
+        URI(link.baseUri()).resolve(URI(link.attr("href"))).toString()
+    } catch (_: URISyntaxException) {
+        null
     }
 
     fun edition(legacy: AniWaveDetail): Boolean? = seriesLabel(legacy)?.dubbed
