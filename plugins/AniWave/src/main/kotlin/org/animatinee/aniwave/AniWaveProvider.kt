@@ -312,13 +312,18 @@ internal class AniWaveProvider(
                 val streams = primaryPage?.let { available { playback.resolve(original, it) } }.orEmpty()
                 // Native playback may reject a URL after loadLinks. Publish the original source as soon as it resolves.
                 if (publishPrimaryWhenReady) emitLegacy(streams, emitLink)
-                streams
+                primaryPage to streams
             }
             val cxWatch = secondary ?: parent?.let { available { oldMatch(original, it) } }
             val hasCx = cxWatch != null && loadCxLinks(cxWatch, emitCaption, emitLink)
-            val streams = legacyRequest.await()
+            val (primaryPage, streams) = legacyRequest.await()
             if (!publishPrimaryWhenReady) emitLegacy(streams, emitLink)
-            if (streams.isEmpty() && !hasCx) throw ErrorLoadingException("No supported guest player is available for this AniWave episode.")
+            if (streams.isEmpty() && !hasCx) {
+                val hosts = primaryPage?.let(playback::unsupportedPlayerHosts).orEmpty()
+                throw ErrorLoadingException(if (hosts.isNotEmpty()) {
+                    "This AniWave episode uses unsupported player hosts: ${hosts.joinToString(", ")}. No supported backup was found."
+                } else "No supported guest player is available for this AniWave episode.")
+            }
             true
         }
     }
