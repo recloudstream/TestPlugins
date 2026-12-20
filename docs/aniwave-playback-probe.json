@@ -1,0 +1,47 @@
+{
+  "watch_get_status": 200,
+  "watch_cookie_count": 0,
+  "post_url": "https://aniwave.cx/api/p",
+  "request_fields": {"1": 21, "2": 1, "3": "sub"},
+  "post_status": 200,
+  "content_type": "application/x-protobuf",
+  "response_bytes": 232,
+  "decoded_fields": {
+    "1": 1,
+    "2": 1,
+    "3": "sub",
+    "4": "vm",
+    "5": [
+      {"1": "vm", "2": "Vidstream-1", "3": "sub", "4": 1, "5": "frame"},
+      {"1": "rv", "2": "Vidstream-2", "3": "sub", "4": 1, "5": "frame"},
+      {"1": "v3", "2": "Vidstream-3", "3": "sub", "4": 1, "5": "frame"},
+      {"1": "v4", "2": "Vidstream-4", "3": "sub", "4": 1, "5": "frame"}
+    ],
+    "6": [
+      {"1": "https://strm.cx/stream/anilist/21/1/sub?color=5a2e98&autoplay=1", "2": "Auto", "4": "frame"}
+    ],
+    "11": "frame"
+  },
+  "frame_get_status": 200,
+  "published_configuration": {
+    "source_type": "application/x-mpegurl",
+    "subtitle_labels": ["Chinese (Simplified)", "Chinese (Traditional)", "English", "Spanish (Latin America)"]
+  },
+  "hls_get_without_origin_status": 403,
+  "hls_get_status": 200,
+  "english_subtitle_get_status": 200,
+  "required_media_headers": {
+    "Origin": "https://strm.cx",
+    "Referer": "https://strm.cx/"
+  },
+  "english_subtitle_format": "ASS",
+  "browser_playback": {
+    "first_current_time_seconds": 9.977851,
+    "second_current_time_seconds": 23.218931,
+    "ready_state": 4,
+    "media_error": null
+  },
+  "native_decode": {"exit_code": 0, "frames": 150, "duration_seconds": 5.005},
+  "live_provider_check": "passed: .stream bookmark through .cx to playlists, segment and English subtitles",
+  "verification_challenge_returned_by_resolve": false
+}

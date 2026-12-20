@@ -12,6 +12,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AniWaveDubMatchTest {
+    @Test fun knownPublicCatalogIdentityStillRequiresFreshMatchingDetails() = runBlocking<Unit> {
+        val known = AniWaveCxCard(21, "One Piece", "https://aniwave.cx/watch/one-piece-21/ep-1",
+            null, "TV", 1999, listOf("One Piece"))
+        val verified = AniWaveCxDetail(known, null, null, 1999, emptyList(), null,
+            listOf(AniWaveCxEpisode(1, "First", null, null, null)))
+        val matcher = AniWaveDubMatch({ error("Autocomplete should not be needed") }, { verified }, listOf(known))
+        assertEquals(verified, matcher.catalogTitle("One Piece", 1999, "TV"))
+        val conflicting = AniWaveDubMatch({ emptyList() }, { verified.copy(year = 2025) }, listOf(known))
+        assertNull(conflicting.catalogTitle("One Piece", 1999, "TV"))
+        assertNull(conflicting.catalogTitle("One Piece", 1999, "MOVIE"))
+    }
+
     private fun AniWaveDubMatch.parentSeries(url: String, html: String) =
         parentSeries(Jsoup.parse(html, url))
 

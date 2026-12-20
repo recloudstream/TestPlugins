@@ -84,6 +84,25 @@ class AniWaveSourcesTest {
         assertEquals(3, captions.distinctBy { it.url }.size)
     }
 
+    @Test fun browserHeadersSurviveVideoAndCaptionCallbacksAndAudioMerging() = runBlocking<Unit> {
+        val browserHeaders = mapOf("User-Agent" to ANIWAVE_BROWSER_USER_AGENT,
+            "Origin" to "https://strm.cx", "Referer" to "https://strm.cx/")
+        val provider = AniWaveProvider({ details }, { _, _ -> search }) { _, _, dub, _, _ ->
+            val original = option(dub)
+            original.copy(
+                streams = original.streams.map { it.copy(headers = browserHeaders, referer = "https://strm.cx/") },
+                subtitles = original.subtitles.map { it.copy(headers = browserHeaders) },
+            )
+        }
+        val links = mutableListOf<ExtractorLink>()
+        val subtitles = mutableListOf<SubtitleFile>()
+        assertTrue(provider.loadLinks(cxSeries, false, subtitles::add, links::add))
+        assertEquals(2, links.size)
+        assertEquals(3, subtitles.size)
+        assertTrue(links.all { it.headers == browserHeaders && it.referer == "https://strm.cx/" })
+        assertTrue(subtitles.all { it.headers == browserHeaders })
+    }
+
     @Test fun missingRequestedDubNeverPlaysTheSubbedEdition() {
         val attempted = mutableListOf<Boolean>()
         val provider = AniWaveProvider({ details }, { _, _ -> search }) { _, _, dub, _, _ ->
@@ -96,15 +115,11 @@ class AniWaveSourcesTest {
         assertEquals(listOf(true), attempted)
     }
 
-    @Test fun searchKeepsSeparateOriginsAndSurvivesEitherOutage() = runBlocking {
-        val old = """<div class="postbody"><div class="listupd"><article class="bs"><div class="bsx">
-          <a href="$legacySeries"><div class="tt"><h2>$title</h2></div><div class="typez">Anime</div></a>
-          </div></article></div></div>"""
-        val both = AniWaveProvider({ old }, { _, _ -> search }).search(title)
-        assertEquals(listOf(legacySeries, cxSeries), both.map { it.url })
-        assertEquals(2, both.distinctBy { it.name }.size)
-        assertEquals(legacySeries, AniWaveProvider({ old }, { _, _ -> error("Offline") }).search(title).single().url)
+    @Test fun searchUsesTheCurrentCatalogWithoutRequestingTheUnavailableSiSite() = runBlocking<Unit> {
         assertEquals(cxSeries, AniWaveProvider({ error("Offline") }, { _, _ -> search }).search(title).single().url)
+        assertThrows(ErrorLoadingException::class.java) {
+            runBlocking { AniWaveProvider({ error("No legacy requests") }, { _, _ -> error("Offline") }).search(title) }
+        }
     }
 
     @Test fun legacyHomeOutageKeepsEachCxShelfAndItsAudioChoices() = runBlocking {

@@ -43,7 +43,7 @@ class AniWaveCxPlaybackTest {
 
     @Test fun dubAvailabilityUsesOneDefaultRequestAndNeverRequestsOtherMirrors() = runBlocking {
         val title = "Solo Leveling Season 2"
-        val expected = n(1, 176496) + n(2, 13) + s(3, "dub") + s(6, title)
+        val expected = n(1, 176496) + n(2, 13) + s(3, "dub")
         var requests = 0
         val resolver = AniWaveCxPlayback { input ->
             requests++
@@ -99,7 +99,7 @@ class AniWaveCxPlaybackTest {
     @Test fun matchesGuestRequestAndPreservesFirstPartyHlsAndPublishedCaptions() = runBlocking {
         val resolver = AniWaveCxPlayback { request ->
             // Omitted default server and absent MAL ID, as in the public player's prefetch.
-            assertArrayEquals(byteArrayOf(8, 21, 16, 1, 26, 3, 100, 117, 98, 50, 9) + "One Piece".toByteArray(), request)
+            assertArrayEquals(byteArrayOf(8, 21, 16, 1, 26, 3, 100, 117, 98), request)
             defaultReply + source(video) + caption(captions)
         }
         val result = resolver.resolve(21, 1, true, "One Piece")
@@ -109,15 +109,16 @@ class AniWaveCxPlaybackTest {
 
     @Test fun queriesAllReadyNativeAlternativesAndIsolatesFailuresAndDuplicates() = runBlocking {
         val common = n(1, 21) + n(2, 1) + s(3, "dub")
-        val suffix = n(5, 500) + s(6, "Example")
         val resolver = AniWaveCxPlayback { request ->
             when {
-                request.contentEquals(common + suffix) -> defaultReply + server("vs", "Vidstream") +
+                request.contentEquals(common) -> defaultReply + server("vs", "Vidstream") +
                     server("mc", "MyCloud") + server("fm", "Frame", mode = "frame") +
                     server("jp", "Other audio", audio = "sub") + server("x", "Offline", ready = 0) +
                     source(video) + caption(captions)
-                request.contentEquals(common + s(4, "vs") + suffix) -> throw IOException("Offline")
-                request.contentEquals(common + s(4, "mc") + suffix) -> status("mc") + source(video) +
+                request.contentEquals(common + s(4, "vs")) -> throw IOException("Offline")
+                request.contentEquals(common + s(4, "fm")) -> status("fm", mode = "frame") +
+                    source("https://unsupported.example/player", mode = "frame")
+                request.contentEquals(common + s(4, "mc")) -> status("mc") + source(video) +
                     source("/api/m?k=second") + caption(captions) + caption("/api/m?k=second-caption", "French")
                 else -> error("Unexpected server selection")
             }
@@ -129,7 +130,7 @@ class AniWaveCxPlaybackTest {
 
     @Test fun defaultFrameStillTriesAdvertisedNativePlayer() = runBlocking {
         val resolver = AniWaveCxPlayback { request ->
-            if (request.contentEquals(n(1, 21) + n(2, 1) + s(3, "sub") + s(6, "Test"))) {
+            if (request.contentEquals(n(1, 21) + n(2, 1) + s(3, "sub"))) {
                 status("fm", audio = "sub", mode = "frame") + server("fm", "Frame", mode = "frame", audio = "sub") +
                     server("by", "Byse", audio = "sub") + source("/api/m?k=frame", mode = "frame")
             } else {

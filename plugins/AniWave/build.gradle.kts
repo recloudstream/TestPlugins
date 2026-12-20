@@ -2,7 +2,7 @@
 version = 1
 
 cloudstream {
-    description = "Anime from aniwave.si and aniwave.cx, including English dubs and captions on supported episodes"
+    description = "Anime from aniwave.cx and aniwave.bz, including English dubs and captions on supported episodes"
     authors = listOf("AniMatinee")
     status = 3
     language = "en"

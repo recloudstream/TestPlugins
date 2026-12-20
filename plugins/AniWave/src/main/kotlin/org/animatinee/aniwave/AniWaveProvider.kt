@@ -53,9 +53,7 @@ private enum class CxEdition(val key: String, val audioChoices: List<Boolean>) {
 private data class CxWatch(val id: Int, val number: Int, val title: String, val edition: CxEdition)
 
 private fun cxWatch(value: String): CxWatch? {
-    val url = value.toHttpUrlOrNull() ?: return null
-    if (!url.isHttps || url.host != "aniwave.cx" || url.port != 443 || url.username.isNotEmpty() ||
-        url.password.isNotEmpty() || url.query != null) return null
+    val url = aniWaveUrl(value)?.takeIf { it.host == "aniwave.cx" } ?: return null
     val path = cxWatchPath.matchEntire(url.encodedPath) ?: return null
     val id = path.groupValues[2].toIntOrNull() ?: return null
     val number = path.groupValues[3].toIntOrNull() ?: return null
@@ -87,26 +85,19 @@ internal class AniWaveProvider(
 ) : MainAPI() {
     constructor(get: suspend (String) -> String = ::aniWaveGuestPage) : this(get, ::aniWaveGuestJson)
     override var name = "AniWave"
-    override var mainUrl = "https://aniwave.si"
+    override var mainUrl = CX_ORIGIN
     override var lang = "en"
     override val supportedTypes = setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)
     override val hasMainPage = true
-    override val mainPage = buildList {
-        for (shelf in AniWaveShelf.entries) {
-            if (shelf == AniWaveShelf.DUBBED) continue
-            add(MainPageData(name = shelf.label, data = shelf.data))
-            if (shelf == AniWaveShelf.LATEST) {
-                for (cxShelf in AniWaveCxShelf.entries) add(MainPageData(name = cxShelf.label, data = cxShelf.data))
-            }
-        }
-    }
+    override val mainPage = AniWaveCxShelf.entries.map { MainPageData(name = it.label, data = it.data) }
     override val hasDownloadSupport = false
     override val hasChromecastSupport = false
 
-    private val catalog = AniWaveCatalog(mainUrl, get)
+    private val catalog = AniWaveCatalog("https://aniwave.si", get)
     private val playback = AniWavePlayback(get)
     private val cx = AniWaveCxCatalog(CX_ORIGIN, get, postJson)
-    private val match = AniWaveDubMatch(cx::search, cx::detail)
+    private val streamCatalog = AniWaveStreamCatalog(get)
+    private val match = AniWaveDubMatch(cx::search, cx::detail, cx.verifiedTitles)
     private val dubGaps = AniWaveDubGaps(hasCxDub)
 
     private val AniWaveKind.tvType: TvType
@@ -128,12 +119,17 @@ internal class AniWaveProvider(
         else -> TvType.Anime
     }
 
-    private fun cxCard(item: AniWaveCxCard, dubOnly: Boolean, disambiguate: Boolean = false): SearchResponse {
+    private fun cxCard(
+        item: AniWaveCxCard,
+        dubOnly: Boolean,
+        disambiguate: Boolean = false,
+        edition: CxEdition = if (dubOnly) CxEdition.DUB else CxEdition.ALL,
+    ): SearchResponse {
         val title = if (disambiguate) "${item.title} (AniWave.cx)" else item.title
-        val url = if (dubOnly) item.url + "#dub" else item.url
+        val url = if (edition == CxEdition.ALL) item.url else item.url + "#${edition.key}"
         return newAnimeSearchResponse(title, url, cxType(item.format), fix = false) {
             posterUrl = item.poster
-            if (dubOnly) addDubStatus(true)
+            if (edition == CxEdition.DUB) addDubStatus(true)
         }
     }
 
@@ -157,37 +153,54 @@ internal class AniWaveProvider(
 
     override suspend fun search(query: String): List<SearchResponse> {
         val term = query.trim().takeIf { it.isNotEmpty() } ?: return emptyList()
-        return coroutineScope {
-            val legacyRequest = async { available { catalog.search(term) } }
-            val cxRequest = async { available { cx.search(term) } }
-            val legacy = legacyRequest.await()
-            val newer = cxRequest.await()
-            val classics = cx.classics.filter { card -> card.aliases.any { it.contains(term, ignoreCase = true) } }
-            if (legacy == null && newer == null && classics.isEmpty()) throw ErrorLoadingException("Unable to search either AniWave catalog.")
-            val original = legacy.orEmpty()
-            val additional = (newer.orEmpty() + classics).distinctBy { it.id }
-            val legacyNames = original.map { it.title.trim().lowercase() }.toSet()
-            buildList<SearchResponse> {
-                for (i in 0 until maxOf(original.size, additional.size)) {
-                    original.getOrNull(i)?.let { add(card(it)) }
-                    additional.getOrNull(i)?.let { add(cxCard(it, false, it.title.trim().lowercase() in legacyNames)) }
-                }
-            }.distinctBy { it.url }
+        if (term.toHttpUrlOrNull() != null) return searchUrl(term)
+        val newer = available { cx.search(term) }
+        val classics = cx.classics.filter { card -> card.aliases.any { it.contains(term, ignoreCase = true) } }
+        if (newer == null && classics.isEmpty()) throw ErrorLoadingException("Unable to search the AniWave catalog.")
+        return (newer.orEmpty() + classics).distinctBy { it.id }.map { cxCard(it, false) }
+    }
+
+    private suspend fun searchUrl(value: String): List<SearchResponse> {
+        val url = aniWaveUrl(value)?.toString() ?: return emptyList()
+        cxWatch(url)?.let { watch ->
+            val detail = cx.detail(url.substringBefore('#')) ?: return emptyList()
+            return listOf(cxCard(detail.card, watch.edition == CxEdition.DUB, edition = watch.edition))
         }
+        streamWatch(url)?.let { watch ->
+            val detail = streamMatch(watch)
+            val edition = CxEdition.entries.single { it.key == watch.edition }
+            return listOf(cxCard(detail.card, edition == CxEdition.DUB, edition = edition))
+        }
+        if (aniWaveUrl(url)?.host != "aniwave.si") return emptyList()
+        val detail = catalog.detail(url) ?: run {
+            val original = url.substringBefore('#')
+            val path = original.toHttpUrlOrNull()?.encodedPath ?: return emptyList()
+            if (siEpisodeNumber(path) == null) return emptyList()
+            val page = Jsoup.parse(get(original), original)
+            if (!page.matchesSiEpisode(path, null)) return emptyList()
+            val parent = match.parentSeries(page) ?: return emptyList()
+            catalog.detail(parent.seriesUrl)
+        } ?: return emptyList()
+        return listOf(card(detail.card))
     }
 
     override suspend fun load(url: String): LoadResponse {
-        cxWatch(url)?.let { watch ->
-            val detail = cx.detail(url.substringBefore('#')) ?: throw ErrorLoadingException("This AniWave.cx title is unavailable.")
-            return cxDetail(detail, url, watch.edition)
+        val canonical = aniWaveUrl(url)?.toString() ?: throw ErrorLoadingException("This AniWave URL is unavailable.")
+        cxWatch(canonical)?.let { watch ->
+            val detail = cx.detail(canonical.substringBefore('#')) ?: throw ErrorLoadingException("This AniWave.cx title is unavailable.")
+            return cxDetail(detail, canonical, watch.edition)
         }
-        val detail = catalog.detail(url) ?: throw ErrorLoadingException("This AniWave title is unavailable.")
+        streamWatch(canonical)?.let { watch ->
+            val matched = streamMatch(watch)
+            return cxDetail(matched, canonical, CxEdition.entries.single { it.key == watch.edition })
+        }
+        val detail = catalog.detail(canonical) ?: throw ErrorLoadingException("This AniWave title is unavailable.")
         val item = detail.card
         val type = item.kind.tvType
         val matched = match.series(detail)
         val dubbed = match.edition(detail)
         if (detail.episodes.isEmpty() && matched != null && matched.episodes.isNotEmpty() && dubbed != null) {
-            return cxDetail(matched, url, CxEdition.single(dubbed)).also {
+            return cxDetail(matched, canonical, CxEdition.single(dubbed)).also {
                 val edition = if (dubbed) "English dub" else "Subbed playback"
                 it.plot = listOfNotNull("AniWave.cx lists these episodes for the matching edition. $edition availability is checked when you play.", detail.plot ?: matched.plot).joinToString("\n\n")
             }
@@ -278,7 +291,15 @@ internal class AniWaveProvider(
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         if (isCasting) return false
-        cxWatch(data)?.let { watch ->
+        val canonical = aniWaveUrl(data)?.toString() ?: return false
+        streamWatch(canonical)?.let { watch ->
+            val number = watch.number ?: return false
+            val matched = streamMatch(watch)
+            val edition = CxEdition.entries.single { it.key == watch.edition }
+            if (loadCxLinks(CxWatch(matched.card.id, number, matched.card.title, edition), subtitleCallback, callback)) return true
+            throw ErrorLoadingException("No supported player is available for this AniWave episode.")
+        }
+        cxWatch(canonical)?.let { watch ->
             if (loadCxLinks(watch, subtitleCallback, callback)) return true
             throw ErrorLoadingException(when (watch.edition) {
                 CxEdition.DUB -> "No English dub is available for this episode."
@@ -286,7 +307,7 @@ internal class AniWaveProvider(
                 CxEdition.ALL -> "No supported player is available for this episode."
             })
         }
-        val url = data.toHttpUrlOrNull() ?: return false
+        val url = canonical.toHttpUrlOrNull() ?: return false
         if (!url.isHttps || url.host != "aniwave.si" || url.port != 443 || url.username.isNotEmpty() || url.password.isNotEmpty()) return false
         val fragment = url.fragment
         val secondary = when (fragment?.substringBefore('=')) {
@@ -328,6 +349,18 @@ internal class AniWaveProvider(
         }
     }
 
+    private suspend fun streamMatch(watch: AniWaveStreamWatch): AniWaveCxDetail {
+        val title = available { streamCatalog.detail(watch) }
+            ?: throw ErrorLoadingException("This AniWave title is unavailable.")
+        val matched = available { match.catalogTitle(title.title, title.year, title.format) }
+            ?: throw ErrorLoadingException("No supported playback was found for this AniWave title.")
+        val episodes = match.catalogEpisodes(title.episodes, matched)
+        if (episodes.isEmpty() || (watch.number != null && episodes.none { it.number == watch.number })) {
+            throw ErrorLoadingException("No matching episode was found in the supported AniWave catalog.")
+        }
+        return matched.copy(episodes = episodes)
+    }
+
     private suspend fun emitLegacy(streams: List<AniWaveStream>, callback: (ExtractorLink) -> Unit) {
         for (stream in streams) {
             val displayName = stream.server?.let { "$name · $it" } ?: name
@@ -356,7 +389,7 @@ internal class AniWaveProvider(
             requests.map { it.await() }
         }
         val streams = mutableSetOf<String>()
-        val captions = linkedMapOf<String, Pair<String, String>>()
+        val captions = linkedMapOf<String, Pair<AniWaveCxSubtitle, String>>()
         for ((dub, option) in options) {
             if (option == null || option.streams.isEmpty()) continue
             val edition = if (dub) "English dub" else "Subbed"
@@ -364,19 +397,22 @@ internal class AniWaveProvider(
                 if (!streams.add(stream.url)) continue
                 val label = listOf("AniWave.cx", edition, stream.server, stream.quality).filter { it.isNotBlank() }.joinToString(" · ")
                 callback(newExtractorLink(name, label, stream.url, ExtractorLinkType.M3U8) {
+                    headers = stream.headers
+                    referer = stream.referer
                     // Auto is an adaptive master. Report a resolution only when the source specifies one.
                     videoHeight.find(stream.quality)?.groupValues?.get(1)?.toIntOrNull()?.let { quality = it }
                 })
             }
             for (caption in option.subtitles) {
-                captions.getOrPut(caption.url) { caption.language to edition }
+                captions.getOrPut(caption.url) { caption to edition }
             }
         }
-        val ambiguous = captions.values.groupBy { it.first }.filterValues { rows -> rows.distinct().size > 1 }.keys
+        val ambiguous = captions.values.groupBy { it.first.language }
+            .filterValues { rows -> rows.map { it.second }.distinct().size > 1 }.keys
         for ((url, track) in captions) {
-            val (language, edition) = track
-            val label = if (language in ambiguous) "$language ($edition)" else language
-            subtitleCallback(newSubtitleFile(label, url))
+            val (caption, edition) = track
+            val label = if (caption.language in ambiguous) "${caption.language} ($edition)" else caption.language
+            subtitleCallback(newSubtitleFile(label, url) { headers = caption.headers })
         }
         return streams.isNotEmpty()
     }
@@ -398,6 +434,6 @@ private suspend fun guestText(builder: Request.Builder): String = try {
         if (!response.isSuccessful) throw ErrorLoadingException("AniWave returned HTTP ${response.code}.")
         response.body.string()
     }
-} catch (_: IOException) {
-    throw ErrorLoadingException("Unable to reach the AniWave catalog or player.")
+} catch (error: IOException) {
+    throw ErrorLoadingException("Unable to reach the AniWave catalog or player.").apply { initCause(error) }
 }

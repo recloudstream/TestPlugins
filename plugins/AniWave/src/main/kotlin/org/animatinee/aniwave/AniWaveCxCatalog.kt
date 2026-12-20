@@ -73,6 +73,11 @@ internal class AniWaveCxCatalog(
         classic(19, "Monster", 2004, "/i/c/c7/c7d07c6726fb3e80a0d22543f22092f1.jpg"),
     )
 
+    // These catalog identities can be verified through live details without depending on autocomplete.
+    val verifiedTitles: List<AniWaveCxCard>
+        get() = classics + AniWaveCxCard(21, "One Piece", watchUrl(21, "One Piece"), null,
+            "TV", 1999, listOf("One Piece", "ONE PIECE"))
+
     private fun classic(id: Int, title: String, year: Int, poster: String, vararg aliases: String) =
         AniWaveCxCard(id, title, watchUrl(id, title), origin.resolve(poster).toString(), "TV", year, listOf(title, *aliases))
 

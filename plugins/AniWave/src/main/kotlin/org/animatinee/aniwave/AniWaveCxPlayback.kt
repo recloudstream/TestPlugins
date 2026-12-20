@@ -13,25 +13,38 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
-internal data class AniWaveCxStream(val url: String, val server: String, val quality: String)
-internal data class AniWaveCxSubtitle(val url: String, val language: String)
+internal data class AniWaveCxStream(
+    val url: String, val server: String, val quality: String,
+    val headers: Map<String, String> = emptyMap(), val referer: String = "",
+)
+internal data class AniWaveCxSubtitle(
+    val url: String, val language: String, val headers: Map<String, String> = emptyMap(),
+)
 internal data class AniWaveCxOptions(
     val streams: List<AniWaveCxStream> = emptyList(),
     val subtitles: List<AniWaveCxSubtitle> = emptyList(),
 )
 
-internal class AniWaveCxPlayback(private val post: suspend (ByteArray) -> ByteArray = ::postGuestRequest) {
+@Suppress("UNUSED_PARAMETER") // Keep the provider's title/MAL hint callback signature compatible.
+internal class AniWaveCxPlayback(
+    getFrame: suspend (String) -> String = ::getGuestFrame,
+    private val post: suspend (ByteArray) -> ByteArray = ::postGuestRequest,
+) {
     private val requests = Semaphore(3)
+    private val frames = AniWaveFramePlayback(getFrame)
 
     // A catalog check uses only the initial player reply. Playback resolves fresh links and mirrors.
     suspend fun hasDub(mediaId: Int, episode: Int, titleHint: String): Boolean {
         if (mediaId <= 0 || episode <= 0) return false
-        val first = request(mediaId, episode, "dub", "", null, titleHint) ?: return false
-        return first.nativeStreams(first.readyServers("dub")).isNotEmpty()
+        val first = request(mediaId, episode, "dub", "") ?: return false
+        return options(first, first.readyServers("dub"), mediaId, episode, "dub").streams.isNotEmpty()
     }
 
     suspend fun resolve(
@@ -42,7 +55,7 @@ internal class AniWaveCxPlayback(private val post: suspend (ByteArray) -> ByteAr
 
         // The site's initial play request leaves the server blank. Resolve only native HLS
         // alternatives the reply actually offers for this audio edition.
-        suspend fun player(server: String) = request(mediaId, episode, audio, server, malId, titleHint)
+        suspend fun player(server: String) = request(mediaId, episode, audio, server)
         val first = player("") ?: return AniWaveCxOptions()
         val servers = first.readyServers(audio)
         val alternatives = servers.keys.filter { it != first.text(4) }.take(8)
@@ -50,31 +63,32 @@ internal class AniWaveCxPlayback(private val post: suspend (ByteArray) -> ByteAr
             listOf(first) + alternatives.map { code -> async { player(code) } }.awaitAll().filterNotNull()
         }
         val streams = mutableListOf<AniWaveCxStream>()
-        val captions = linkedMapOf<String, Pair<String, String>>()
+        val captions = linkedMapOf<String, Pair<AniWaveCxSubtitle, String>>()
         for (reply in replies) {
-            val links = reply.nativeStreams(servers)
+            val resolved = options(reply, servers, mediaId, episode, audio)
+            val links = resolved.streams
             val label = links.firstOrNull()?.server ?: continue
             streams += links
+            for (track in resolved.subtitles) captions.getOrPut(track.url) { track to label }
             for (track in reply.messages(7)) {
                 if (track.text(5) !in setOf(null, "", "captions", "subtitles")) continue
                 val url = deliveryUrl(track.text(1)) ?: continue
                 val language = track.text(2)?.takeIf(String::isNotBlank) ?: track.text(3)?.takeIf(String::isNotBlank)
-                if (language != null && url !in captions) captions[url] = language to label
+                if (language != null && url !in captions) captions[url] = AniWaveCxSubtitle(url, language) to label
             }
         }
         // Different players can offer different translations under the same language label.
         // Keep the original track URLs and distinguish their menus without fetching captions at startup.
-        val languageCounts = captions.values.groupingBy { it.first }.eachCount()
-        val subtitles = captions.map { (url, track) ->
-            val (language, server) = track
-            val label = if (languageCounts[language] == 1) language else "$language ($server)"
-            AniWaveCxSubtitle(url, label)
+        val languageCounts = captions.values.groupingBy { it.first.language }.eachCount()
+        val subtitles = captions.values.map { (track, server) ->
+            val label = if (languageCounts[track.language] == 1) track.language else "${track.language} ($server)"
+            track.copy(language = label)
         }
         return AniWaveCxOptions(streams.distinctBy { it.url }, subtitles)
     }
 
-    private suspend fun request(mediaId: Int, episode: Int, audio: String, server: String, malId: Int?, title: String): Fields? = try {
-        val payload = encodeRequest(mediaId, episode, audio, server, malId, title)
+    private suspend fun request(mediaId: Int, episode: Int, audio: String, server: String): Fields? = try {
+        val payload = encodeRequest(mediaId, episode, audio, server)
         val response = requests.withPermit { post(payload) }
         Fields(response).takeIf { it.number(2) == episode.toLong() && it.text(3) == audio }
     } catch (_: IOException) {
@@ -84,8 +98,25 @@ internal class AniWaveCxPlayback(private val post: suspend (ByteArray) -> ByteAr
     private fun Fields.readyServers(audio: String): Map<String, String> = messages(5).mapNotNull { entry ->
         val code = entry.text(1)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
         val label = entry.text(2)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
-        if (entry.text(3) == audio && entry.number(4) == 1L && entry.text(5) == "hls") code to label else null
+        if (entry.text(3) == audio && entry.number(4) == 1L && entry.text(5) in setOf("hls", "frame")) code to label else null
     }.toMap()
+
+    private suspend fun options(reply: Fields, servers: Map<String, String>, id: Int, episode: Int, audio: String): AniWaveCxOptions {
+        if (reply.number(1) != 1L) return AniWaveCxOptions()
+        val native = reply.nativeStreams(servers)
+        if (reply.text(11) != "frame") return AniWaveCxOptions(native)
+        val label = servers[reply.text(4)] ?: return AniWaveCxOptions()
+        val sources = mutableListOf<AniWaveCxStream>()
+        val tracks = mutableListOf<AniWaveCxSubtitle>()
+        for (source in reply.messages(6)) {
+            if (source.text(4) != "frame") continue
+            val frame = source.text(1) ?: continue
+            val result = frames.resolve(frame, id, episode, audio, label)
+            sources += result.streams
+            tracks += result.subtitles
+        }
+        return AniWaveCxOptions(sources, tracks)
+    }
 
     private fun Fields.nativeStreams(servers: Map<String, String>): List<AniWaveCxStream> {
         if (number(1) != 1L || text(11) != "hls") return emptyList()
@@ -101,7 +132,20 @@ internal class AniWaveCxPlayback(private val post: suspend (ByteArray) -> ByteAr
 private val site = URI("https://aniwave.cx/")
 private const val MAX_REPLY = 256 * 1024
 private val guestClient by lazy {
-    OkHttpClient.Builder().callTimeout(25, TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).build()
+    val cookies = object : CookieJar {
+        private val saved = mutableListOf<Cookie>()
+        @Synchronized override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            for (cookie in cookies) {
+                saved.removeAll { it.name == cookie.name && it.domain == cookie.domain && it.path == cookie.path }
+                saved.add(cookie)
+            }
+            saved.removeAll { it.expiresAt <= System.currentTimeMillis() }
+        }
+        @Synchronized override fun loadForRequest(url: HttpUrl): List<Cookie> =
+            saved.filter { it.expiresAt > System.currentTimeMillis() && it.matches(url) }
+    }
+    OkHttpClient.Builder().cookieJar(cookies).callTimeout(25, TimeUnit.SECONDS)
+        .followRedirects(false).followSslRedirects(false).build()
 }
 
 private fun deliveryUrl(value: String?): String? {
@@ -120,8 +164,15 @@ private fun deliveryUrl(value: String?): String? {
 }
 
 private suspend fun postGuestRequest(bytes: ByteArray): ByteArray {
+    val fields = Fields(bytes)
+    val id = fields.number(1) ?: throw IOException("Missing media ID.")
+    val episode = fields.number(2) ?: throw IOException("Missing episode number.")
+    val watch = "https://aniwave.cx/watch/$id/ep-$episode"
+    getGuestPage(watch, "https://aniwave.cx/")
     val type = "application/x-protobuf".toMediaType()
-    val request = Request.Builder().url("https://aniwave.cx/api/p").post(bytes.toRequestBody(type)).build()
+    val request = Request.Builder().url("https://aniwave.cx/api/p").post(bytes.toRequestBody(type))
+        .header("User-Agent", ANIWAVE_BROWSER_USER_AGENT).header("Origin", "https://aniwave.cx")
+        .header("Referer", watch).header("Accept", "application/x-protobuf").build()
     return guestClient.newCall(request).readGuestBody { response ->
         val mime = response.body.contentType()
         if (!response.isSuccessful || mime?.type != "application" || mime.subtype != "x-protobuf") {
@@ -133,9 +184,38 @@ private suspend fun postGuestRequest(bytes: ByteArray): ByteArray {
     }
 }
 
+private suspend fun getGuestFrame(url: String): String = getGuestPage(url, "https://aniwave.cx/")
+
+private suspend fun getGuestPage(url: String, referer: String): String {
+    val origin = URI(url)
+    var current = url
+    repeat(4) {
+        val request = Request.Builder().url(current).header("User-Agent", ANIWAVE_BROWSER_USER_AGENT)
+            .header("Referer", referer).build()
+        val result = guestClient.newCall(request).readGuestBody { response ->
+            if (response.code in setOf(301, 302, 303, 307, 308)) {
+                (response.header("Location") ?: throw IOException("Missing page redirect.")) to null
+            } else {
+                if (!response.isSuccessful) throw IOException("AniWave returned HTTP ${response.code}.")
+                if (response.body.source().request(512 * 1024 + 1L)) throw IOException("Oversized AniWave page.")
+                null to response.body.string()
+            }
+        }
+        result.second?.let { return it }
+        val next = try { URI(current).resolve(URI(result.first)) } catch (_: URISyntaxException) {
+            throw IOException("Invalid page redirect.")
+        }
+        if (next.scheme != "https" || next.host != origin.host || next.rawUserInfo != null ||
+            next.rawFragment != null || (next.port != -1 && next.port != 443)
+        ) throw IOException("Unexpected page redirect origin.")
+        current = next.toString()
+    }
+    throw IOException("Too many page redirects.")
+}
+
 // Wire fields are defined by the site's public aniwave-player.js. Mirror its Proto3
 // omission of the optional defaults, including the server on initial play.
-private fun encodeRequest(mediaId: Int, episode: Int, audio: String, server: String, malId: Int?, title: String): ByteArray {
+private fun encodeRequest(mediaId: Int, episode: Int, audio: String, server: String): ByteArray {
     val out = ByteArrayOutputStream()
     fun varint(value: Int) {
         var n = value
@@ -161,8 +241,6 @@ private fun encodeRequest(mediaId: Int, episode: Int, audio: String, server: Str
     number(2, episode)
     text(3, audio)
     text(4, server)
-    number(5, malId ?: 0)
-    text(6, title)
     return out.toByteArray()
 }
 

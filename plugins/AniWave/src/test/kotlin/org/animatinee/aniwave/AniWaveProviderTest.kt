@@ -58,23 +58,24 @@ class AniWaveProviderTest {
             }
         }
         val sections = provider.mainPage
-        assertEquals("Recently Updated", sections.first().name)
-        assertEquals("English Dubbed", sections[1].name)
-        assertEquals("DUBBED", sections[1].data)
+        assertEquals("https://aniwave.cx", provider.mainUrl)
+        assertEquals("English Dubbed", sections.first().name)
+        assertEquals("DUBBED", sections.first().data)
+        assertEquals(4, sections.size)
         assertEquals(sections.size, sections.distinctBy { it.data }.size)
         fun request(name: String) = sections.single { it.name == name }.let {
             MainPageRequest(it.name, it.data, it.horizontalImages)
         }
-        val movies = provider.getMainPage(1, request("Movies")).items.single()
+        val movies = provider.getMainPage(1, MainPageRequest("Movies", "MOVIES", false)).items.single()
         assertEquals("Movies", movies.name)
         assertEquals("Example Movie", movies.list.single().name)
         for (genre in listOf("Ecchi", "Erotica")) {
-            val row = provider.getMainPage(1, request(genre)).items.single()
+            val row = provider.getMainPage(1, MainPageRequest(genre, genre.uppercase(), false)).items.single()
             assertEquals(genre, row.name)
             assertEquals("$genre Title", row.list.single().name)
         }
         assertTrue(provider.getMainPage(1, request("English Dubbed")).items.flatMap { it.list }.isEmpty())
-        assertTrue(provider.getMainPage(1, request("Recently Updated")).items.isEmpty())
+        assertTrue(provider.getMainPage(1, MainPageRequest("Recently Updated", "catalog", false)).items.isEmpty())
     }
 
     @Test
